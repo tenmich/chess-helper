@@ -1,5 +1,11 @@
 # Chess Helper testing
 
+## 1.1.2 mobile
+
+- Delivered the same menu and assets through bounded scriptlets for the iOS and Android WebViews.
+- Kept the controls within the visible viewport and independent of page-body layout changes.
+- Preserved open-menu requests made during startup. Temporary marker network failures leave active controls available.
+
 ## 1.1.1
 
 - Replaced the selectable Stockfish engine with the single-threaded Stockfish 19 Lite WASM build.
