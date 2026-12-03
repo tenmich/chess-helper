@@ -2,7 +2,7 @@
 // @name         Chess Helper Loader
 // @name:ru      Chess Helper Loader
 // @namespace    local.chesscom.coachicons
-// @version      1.1.4
+// @version      1.1.5
 // @icon         https://raw.githubusercontent.com/tenmich/chess-helper/main/icon.jpg
 // @author       @chesshelperr
 // @description  Loads Chess Helper from GitHub in userscript managers.
@@ -18,7 +18,7 @@
 // @noframes
 // @run-at       document-idle
 // @sandbox      JavaScript
-// @require      https://raw.githubusercontent.com/tenmich/chess-helper/main/helper.js?release=1.1.4
+// @require      https://raw.githubusercontent.com/tenmich/chess-helper/main/helper.js?release=1.1.5
 // @updateURL    https://raw.githubusercontent.com/tenmich/chess-helper/main/loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/tenmich/chess-helper/main/loader.user.js
 // ==/UserScript==

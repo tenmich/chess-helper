@@ -1,0 +1,94 @@
+--- a/src/arasanx.cpp
++++ b/src/arasanx.cpp
+@@ -136,6 +136,7 @@
+ 
+ #endif
+ 
++extern "C" int chess_read_line(char*, int);
+ int CDECL main(int argc, char **argv) {
+     signal(SIGINT,SIG_IGN);
+ 
+@@ -227,57 +228,10 @@
+ 
+     Protocol *p = new Protocol(board,trace,ics,cpusSet,memorySet);
+ 
+-#ifdef _WIN32
+-    // setup polling thread for input from engine
+-    polling_terminated = false;
+-    DWORD id;
+-    pollingThreadHandle = CreateThread(NULL,0,
+-                                       inputPoll,p,
+-                                       0,
+-                                       &id);
+-    if (pollingThreadHandle == NULL) {
+-        int nError = GetLastError();
+-        LPSTR errMsg = NULL;
+-
+-        int nChars = FormatMessage(
+-            FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
+-            NULL,
+-            nError,
+-            MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),  // Default language
+-            errMsg,
+-            512,
+-            NULL
+-            );
+-        if (nChars) {
+-            printf("Input thread failed to start: %s\n", errMsg);
+-        }
+-        else {
+-            printf("Input thread failed to start, error code %d\n", nError);
+-        }
+-        LocalFree(errMsg);
+-        exit(-1);
+-    }
+-#else
+-    if (pthread_create(&pollingThreadHandle, NULL, inputPoll, p)) {
+-        perror("input thread creation failed");
+-        exit(-1);
+-    }
+-#endif
+-
+-#ifdef UNIT_TESTS
+-    int errs = doUnit();
+-    cout << "Unit tests ran: " << errs << " error(s)" << endl;
+-#endif
+-
+-    p->poll(polling_terminated);
+-
+-#ifdef _WIN32
+-    TerminateThread(pollingThreadHandle,0);
+-#else
+-    polling_terminated = true;
+-    void *value_ptr;
+-    pthread_join(pollingThreadHandle,&value_ptr);
+-#endif
++    char command[65536];
++    do {
++        chess_read_line(command, sizeof(command));
++    } while (p->webCommand(command));
+     delete p;
+     return 0;
+ }
+--- a/src/protocol.h
++++ b/src/protocol.h
+@@ -24,6 +24,8 @@
+     void dispatchCmd(const string &cmd);
+ 
+     // read input and dispatch commands
++    bool webCommand(const string &cmd) { return do_command(cmd, *main_board); }
++
+     void poll(bool &terminated);
+ 
+     void save_game();
+--- a/src/stdendian.h
++++ b/src/stdendian.h
+@@ -69,7 +69,7 @@
+ #endif
+ 
+ /* Linux / GLIBC */
+-#if defined(__linux__) || defined(__GLIBC__) || defined(__CYGWIN__)
++#if defined(__linux__) || defined(__GLIBC__) || defined(__CYGWIN__) || defined(__EMSCRIPTEN__)
+ #include <endian.h>
+ #include <byteswap.h>
+ #define __ENDIAN_DEFINED        1

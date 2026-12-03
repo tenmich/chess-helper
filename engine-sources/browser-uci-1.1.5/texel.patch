@@ -1,0 +1,67 @@
+--- a/app/texel/enginecontrol.cpp
++++ b/app/texel/enginecontrol.cpp
+@@ -172,7 +172,8 @@
+         this->infinite = &infinite;
+         search = true;
+     }
+-    notifier.notify();
++    doSearch();
++    search = false;
+ }
+ 
+ void
+@@ -194,7 +195,7 @@
+             optionsSetFinished = false;
+         }
+     }
+-    notifier.notify();
++    setOptions();
+ }
+ 
+ void
+@@ -475,7 +476,7 @@
+     sc->timeLimit(minTimeLimit, maxTimeLimit, earlyStopPercentage);
+     bool ownBook = UciParams::ownBook->getBoolPar();
+     bool analyseMode = UciParams::analyseMode->getBoolPar();
+-    int maxPV = (infinite || analyseMode) ? UciParams::multiPV->getIntPar() : 1;
++    int maxPV = UciParams::multiPV->getIntPar();
+     int minProbeDepth = UciParams::minProbeDepth->getIntPar();
+     int whiteContempt = getWhiteContempt(pos.isWhiteMove());
+     sc->setWhiteContempt(whiteContempt);
+--- a/app/texel/uciprotocol.cpp
++++ b/app/texel/uciprotocol.cpp
+@@ -122,15 +122,12 @@
+ 
+ // ----------------------------------------------------------------------------
+ 
++extern "C" int chess_read_line(char*, int);
++
+ void
+ UCIProtocol::main(bool autoStart) {
+     UCIProtocol uciProt(std::cin, std::cout);
+-    auto f = [autoStart,&uciProt](){
+-        uciProt.mainLoop(autoStart);
+-    };
+-    std::thread thread(f);
+-    uciProt.engineThread.mainLoop();
+-    thread.join();
++    uciProt.mainLoop(autoStart);
+ }
+ 
+ UCIProtocol::UCIProtocol(std::istream& is, std::ostream& os)
+@@ -146,12 +143,9 @@
+         handleCommand("uci", os);
+     std::string line;
+     while (true) {
+-        getline(is, line);
+-        if (!is.good()) {
+-            if (engine)
+-                engine->stopSearch();
+-            break;
+-        }
++        char command[65536];
++        chess_read_line(command, sizeof(command));
++        line = command;
+         handleCommand(line, os);
+         if (quit)
+             break;

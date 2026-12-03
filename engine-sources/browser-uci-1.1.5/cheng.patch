@@ -1,0 +1,75 @@
+--- a/src/cheng4/engine.cpp
++++ b/src/cheng4/engine.cpp
+@@ -123,7 +123,7 @@
+ {
+ 	abortSearch();
+ 	delete tt;
+-	mainThread->kill();
++	delete mainThread;
+ }
+ 
+ // run engine (no allocation done until this is called)
+@@ -162,11 +162,7 @@
+ 		}
+ 	}
+ 	pondering = uciMode ? 0 : mode.ponder;
+-	mainThread->setMode( mode );
+-	mainThread->search.startSearch.reset();
+-	mainThread->commandEvent.signal();
+-	if ( !pondering )
+-		mainThread->search.startSearch.wait();
++	mainThread->search.iterate(mainThread->search.board, mode);
+ }
+ 
+ void Engine::setPonder( bool ponder_ )
+--- a/src/cheng4/main.cpp
++++ b/src/cheng4/main.cpp
+@@ -32,6 +32,7 @@
+ #include "protocol.h"
+ #include <iostream>
+ 
++extern "C" int chess_read_line(char*, int);
+ int main( int argc, char **argv )
+ {
+ 	// disable I/O buffering
+@@ -46,14 +47,14 @@
+ 	cheng4::Engine *eng = new cheng4::Engine;
+ 	cheng4::Protocol *proto = new cheng4::Protocol( *eng );
+ 
+-	eng->run();
++	// The UCI Worker calls the search synchronously.
+ 
+ 	while ( !proto->shouldQuit() )
+ 	{
+ 		std::string line;
+-		std::getline( std::cin, line );
+-		if ( !std::cin.good() )
+-			line = "quit";
++		char input[65536];
++		chess_read_line(input, sizeof(input));
++		line = input;
+ 		proto->parse( line );
+ 	}
+ 
+--- a/src/cheng4/tables.cpp
++++ b/src/cheng4/tables.cpp
+@@ -425,7 +425,7 @@
+ 		__cpuid(id, 1);
+ 		hwPopCnt = (id[2] & 0x800000) != 0;
+ 	}
+-#elif defined(__GNUC__) && !defined(__ANDROID__)
++#elif defined(__GNUC__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+ 	int id[4] = {0};
+ 	asm(
+ 		"cpuid":
+--- a/src/cheng4/tables.h
++++ b/src/cheng4/tables.h
+@@ -305,6 +305,8 @@
+ 					return (uint)(__popcnt( (u32)(val & 0xffffffffu) ) + __popcnt( (u32)(val >> 32) ));
+ 				#endif
+ 			#endif
++		#elif defined(__EMSCRIPTEN__)
++			return (uint)__builtin_popcountll(val);
+ 		#elif defined(__GNUC__)
+ 			#if defined(IS_X64)
+ 				u64 res;

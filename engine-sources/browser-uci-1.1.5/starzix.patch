@@ -1,0 +1,155 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -4,6 +4,7 @@
+ #include "search.hpp"
+ #include "uci.hpp"
+ 
++extern "C" int chess_read_line(char*, int);
+ int main(int argc, char* argv[])
+ {
+     std::cout << "Starzix 6.1 by zzzzz" << std::endl;
+@@ -16,6 +17,7 @@
+         std::cout << "Not using avx2 or avx512 (slow)" << std::endl;
+     #endif
+ 
++    nnue::loadWebNet();
+     Searcher searcher = Searcher();
+     printTTSize(searcher.mTT);
+ 
+@@ -34,8 +36,11 @@
+     }
+ 
+     // UCI loop
+-    while (uci::runCommand(command, searcher))
+-        std::getline(std::cin, command);
++    char input[65536];
++    while (uci::runCommand(command, searcher)) {
++        chess_read_line(input, sizeof(input));
++        command = input;
++    }
+ 
+     return 0;
+ }
+--- a/src/nnue.hpp
++++ b/src/nnue.hpp
+@@ -52,8 +52,14 @@
+     i16 outputBias;
+ };
+ 
+-INCBIN(NetFile, "src/net.bin");
+-const Net* NET = (const Net*)gNetFileData;
++inline Net webNet;
++const Net* NET = &webNet;
++inline void loadWebNet() {
++    auto* file = std::fopen("/netz", "rb");
++    constexpr size_t parameterBytes = offsetof(Net, outputBias) + sizeof(Net::outputBias);
++    if (!file || std::fread(&webNet, 1, parameterBytes, file) != parameterBytes) std::abort();
++    std::fclose(file);
++}
+ 
+ struct FinnyTableEntry {
+     public:
+--- a/src/search.hpp
++++ b/src/search.hpp
+@@ -115,54 +115,13 @@
+ 
+     inline int setThreads(int numThreads)
+     {
+-        numThreads = std::max(numThreads, 0);
+-
+-        blockUntilSleep();
+-
+-        const Board board = mThreadsData.empty() ? START_BOARD : mainThreadData()->board;
+-
+-        // Remove threads
+-        while (!mThreadsData.empty())
+-        {
+-            ThreadData* lastThreadData = mThreadsData.back();
+-
+-            lastThreadData->wake(ThreadState::EXIT_ASAP);
+-
+-            {
+-                std::unique_lock<std::mutex> lock(lastThreadData->mutex);
+-
+-                lastThreadData->cv.wait(lock, [lastThreadData] {
+-                    return lastThreadData->threadState == ThreadState::EXITED;
+-                });
+-            }
+-
+-            if (mNativeThreads.back().joinable())
+-                mNativeThreads.back().join();
+-
+-            mNativeThreads.pop_back();
+-            delete lastThreadData, mThreadsData.pop_back();
+-        }
+-
+-        mThreadsData.reserve(numThreads);
+-        mNativeThreads.reserve(numThreads);
+-
+-        // Add threads
+-        while (int(mThreadsData.size()) < numThreads)
+-        {
+-            ThreadData* threadData = new ThreadData();
+-            std::thread nativeThread([=, this]() mutable { loop(threadData); });
+-
+-            mThreadsData.push_back(threadData);
+-            mNativeThreads.push_back(std::move(nativeThread));
+-        }
+-
+-        mThreadsData.shrink_to_fit();
+-        mNativeThreads.shrink_to_fit();
+-
+-        if (!mThreadsData.empty())
+-            mainThreadData()->board = board;
+-
+-        return numThreads;
++        if (numThreads == 0) {
++            for (auto* td : mThreadsData) delete td;
++            mThreadsData.clear();
++            return 0;
++        }
++        if (mThreadsData.empty()) mThreadsData.push_back(new ThreadData());
++        return 1;
+     }
+ 
+     inline std::pair<Move, i32> search(
+@@ -182,7 +141,6 @@
+         mPrintInfo = printInfo;
+         mStopSearch = false;
+ 
+-        blockUntilSleep();
+ 
+         mainThreadData()->nodes = 0;
+         mainThreadData()->accumulators[0] = BothAccumulators(mainThreadData()->board);
+@@ -222,10 +180,9 @@
+             td->nodesByMove = { };
+             td->pliesData[0] = PlyData();
+             td->accumulatorPtr = &(td->accumulators[0]);
+-            td->wake(ThreadState::SEARCHING);
+-        }
+-
+-        blockUntilSleep();
++            iterativeDeepening(*td);
++        }
++
+ 
+         return { bestMoveRoot(), mainThreadData()->score };
+     }
+--- a/src/simd.hpp
++++ b/src/simd.hpp
+@@ -3,7 +3,7 @@
+ #pragma once
+ 
+ #include "utils.hpp"
+-#include <immintrin.h>
++#include <array>
+ 
+ #if (defined(__AVX512F__) && defined(__AVX512BW__)) || defined(__AVX2__)
+ 
+@@ -97,5 +97,5 @@
+         #endif
+     }
+ #else
+-    using Vec = __m128i;
++    using Vec = std::array<i16, 8>;
+ #endif

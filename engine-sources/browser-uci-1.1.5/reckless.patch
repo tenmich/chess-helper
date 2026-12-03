@@ -1,0 +1,145 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -36,3 +36,10 @@
+ 
+     uci::message_loop(buffer);
+ }
++
++// Reserved in linear memory for the browser UCI input continuation.
++static mut CHESS_ASYNC_STACK: [u64; 16384] = [0; 16384];
++#[unsafe(no_mangle)]
++extern "C" fn chess_async_stack() -> *mut u64 {
++    &raw mut CHESS_ASYNC_STACK as *mut u64
++}
+--- a/src/threadpool.rs
++++ b/src/threadpool.rs
+@@ -30,8 +30,8 @@
+     }
+ 
+     pub fn new(shared: Arc<SharedContext>) -> Self {
+-        let workers = make_worker_threads(1);
+-        let data = make_thread_data(shared, &workers);
++        let workers = Vec::new();
++        let data = vec![Box::new(ThreadData::new(shared))];
+ 
+         Self { workers, vector: data }
+     }
+@@ -40,10 +40,10 @@
+         let shared = self.vector[0].shared.clone();
+ 
+         self.workers.drain(..).for_each(WorkerThread::join);
+-        self.workers = make_worker_threads(threads);
++        let _ = threads;
+ 
+         std::mem::drop(self.vector.drain(..));
+-        self.vector = make_thread_data(shared, &self.workers);
++        self.vector = vec![Box::new(ThreadData::new(shared))];
+     }
+ 
+     pub fn main_thread(&mut self) -> &mut ThreadData {
+@@ -66,7 +66,7 @@
+         let shared = self.vector[0].shared.clone();
+ 
+         std::mem::drop(self.vector.drain(..));
+-        self.vector = make_thread_data(shared, &self.workers);
++        self.vector = vec![Box::new(ThreadData::new(shared))];
+     }
+ 
+     pub fn execute_searches(&mut self, time_manager: TimeManager, report: Report, shared: &Arc<SharedContext>) {
+@@ -80,42 +80,10 @@
+             x.store((self.main_thread().previous_best_score + 32768) as u32, Ordering::Release);
+         });
+ 
+-        std::thread::scope(|scope| {
+-            let mut handlers = Vec::new();
+-
+-            let thread_count = self.vector.len();
+-
+-            let (t1, rest) = self.vector.split_first_mut().unwrap();
+-            let (w1, rest_workers) = self.workers.split_first().unwrap();
+-
+-            let tm = time_manager.clone();
+-            handlers.push(scope.spawn_into(
+-                move || {
+-                    t1.time_manager = tm;
+-
+-                    search::start(t1, report, thread_count);
+-                    shared.status.set(Status::STOPPED);
+-                },
+-                w1,
+-            ));
+-
+-            for (index, (t, w)) in rest.iter_mut().zip(rest_workers).enumerate() {
+-                let tm = time_manager.clone();
+-                handlers.push(scope.spawn_into(
+-                    move || {
+-                        t.id = index + 1;
+-                        t.time_manager = tm;
+-
+-                        search::start(t, Report::None, thread_count);
+-                    },
+-                    w,
+-                ));
+-            }
+-
+-            for handler in handlers {
+-                handler.join();
+-            }
+-        });
++        let t1 = self.main_thread();
++        t1.time_manager = time_manager;
++        search::start(t1, report, 1);
++        shared.status.set(Status::STOPPED);
+     }
+ }
+ 
+--- a/src/transposition.rs
++++ b/src/transposition.rs
+@@ -359,12 +359,6 @@
+ }
+ 
+ unsafe fn parallel_clear<T: std::marker::Send>(threads: usize, ptr: *mut T, len: usize) {
+-    std::thread::scope(|scope| {
+-        let slice = std::slice::from_raw_parts_mut(ptr, len);
+-
+-        let chunk_size = len.div_ceil(threads);
+-        for chunk in slice.chunks_mut(chunk_size) {
+-            scope.spawn(|| chunk.as_mut_ptr().write_bytes(0, chunk.len()));
+-        }
+-    });
+-}
++    let _ = threads;
++    unsafe { ptr.write_bytes(0, len); }
++}
+--- a/src/uci.rs
++++ b/src/uci.rs
+@@ -37,12 +37,15 @@
+     }
+ }
+ 
++#[link(wasm_import_module = "env")]
++unsafe extern "C" { fn chess_read_line(ptr: *mut u8, capacity: usize) -> usize; }
++
+ pub fn message_loop(mut buffer: VecDeque<String>) {
+     let shared = Arc::new(SharedContext::default());
+     let mut settings = Settings::default();
+     let mut threads = ThreadPool::new(shared.clone());
+ 
+-    let rx = spawn_listener(shared.clone());
++    let mut input = vec![0u8; 65536];
+ 
+     let mut mode = if buffer.is_empty() { Mode::Uci } else { Mode::Cli };
+ 
+@@ -50,10 +53,8 @@
+         let message = if let Some(cmd) = buffer.pop_front() {
+             cmd
+         } else if mode == Mode::Uci {
+-            match rx.recv() {
+-                Ok(cmd) => cmd,
+-                Err(_) => break,
+-            }
++            let length = unsafe { chess_read_line(input.as_mut_ptr(), input.len()) };
++            String::from_utf8_lossy(&input[..length]).into_owned()
+         } else {
+             break;
+         };

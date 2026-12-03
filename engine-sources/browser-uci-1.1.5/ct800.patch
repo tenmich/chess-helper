@@ -1,0 +1,76 @@
+--- a/source/application-uci/play.c
++++ b/source/application-uci/play.c
+@@ -2003,8 +2003,17 @@
+   and saves the mess of throwing around a truckload of memory barriers to
+   ensure that buffer content and indices are written in the right order on
+   any CPU, even with weak memory ordering.*/
++extern int chess_read_line(char*, int);
+ static int Play_Read_Cmd(char *line)
+ {
++    if (!chess_read_line(line, CMD_UCI_LEN)) return 0;
++    if (strncmp(line, "position fen ", 13) != 0) {
++        for (char* cursor = line; *cursor; ++cursor) {
++            if (*cursor >= 'A' && *cursor <= 'Z') *cursor += 'a' - 'A';
++        }
++    }
++    return 1;
++#if 0
+     int res = 0;
+ 
+     Play_Acquire_Lock(&io_lock);
+@@ -2060,6 +2069,7 @@
+     }
+     Play_Release_Lock(&io_lock);
+     return(res);
++#endif
+ }
+ 
+ static enum E_TOKEN_TYPE Play_UCI_Go_Get_Next_Token(const char *line, int *index, char *token, int64_t *value)
+@@ -2601,6 +2611,8 @@
+     }
+ }
+ 
++static void Play_Print_UCI_Info(void);
++
+ static void Play_UCI(void)
+ {
+     static char ALIGN_4 line[CMD_UCI_LEN + 16]; /*static saves stack*/
+@@ -2654,6 +2666,9 @@
+ 
+         /*note that the command is de-cased at this point, except FEN strings.*/
+         line[CMD_UCI_LEN - 1] = '\0'; /*force null termination*/
++        if (!strcmp(line, "uci")) { Play_Print_UCI_Info(); continue; }
++        if (!strcmp(line, "isready")) { Play_Print("readyok\n"); continue; }
++
+ 
+         {
+             int i;
+@@ -3859,7 +3874,7 @@
+     {
+         char line[32];
+         *line = '\0'; /*init to empty string*/
+-        if (Play_Read_Input(line, sizeof(line)) < 0)
++        if (!chess_read_line(line, sizeof(line)))
+             break;
+         line[31] = '\0'; /*force null termination*/
+         if (!Play_Strnicmp_End(line, "uci", 3))
+@@ -3961,18 +3976,8 @@
+         Play_Calibrate_Machine();
+         no_output = 0;
+ 
+-        /*start the UCI input thread*/
+-#ifdef CTWIN
+-        _beginthread(Play_Get_UCI_Input_Thrd, 0, NULL );
+-#else
+-        if (pthread_create(&input_thread, NULL, Play_Get_UCI_Input_Thrd, NULL))
+-        {
+-            Play_Print_Output("info string error (can't create input thread: exiting)\n");
+-            goto mutex_clean_all;
+-        }
+-#endif
+-
+         /*common code path: launch the UCI/worker thread*/
++        Play_Print_UCI_Info();
+         Play_UCI();
+ 
+         /*now for resource clean up. actually, that is not necessary because

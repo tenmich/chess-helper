@@ -1,0 +1,859 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -61,7 +61,7 @@
+ zstd = { version = "0.13.2", optional = true }
+ 
+ # for sharing network weights between processes
+-memmap2 = "0.9.5"
++
+ 
+ # for deconflicting shared weights
+ fxhash = "0.2.1"
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -146,3 +146,10 @@
+         None => Ok(uci::main_loop()?),
+     }
+ }
++
++// Reserved in linear memory for the browser UCI input continuation.
++static mut CHESS_ASYNC_STACK: [u64; 16384] = [0; 16384];
++#[unsafe(no_mangle)]
++extern "C" fn chess_async_stack() -> *mut u64 {
++    &raw mut CHESS_ASYNC_STACK as *mut u64
++}
+--- a/src/nnue/geometry.rs
++++ b/src/nnue/geometry.rs
+@@ -6,9 +6,9 @@
+ #[cfg(target_feature = "avx512vbmi")]
+ pub use vbmi::*;
+ 
+-#[cfg(not(any(target_feature = "neon", target_feature = "avx512vbmi")))]
++#[cfg(not(any(target_arch = "wasm32", target_feature = "neon", target_feature = "avx512vbmi")))]
+ mod avx2;
+-#[cfg(not(any(target_feature = "neon", target_feature = "avx512vbmi")))]
++#[cfg(not(any(target_arch = "wasm32", target_feature = "neon", target_feature = "avx512vbmi")))]
+ pub use avx2::*;
+ 
+ #[cfg(target_feature = "neon")]
+@@ -244,3 +244,8 @@
+ pub fn outgoing_threats(piece: Piece, closest: BitRays) -> BitRays {
+     OUTGOING_THREATS[piece as usize] & closest
+ }
++
++#[cfg(target_arch = "wasm32")]
++mod portable;
++#[cfg(target_arch = "wasm32")]
++pub use portable::*;
+--- /dev/null
++++ b/src/nnue/geometry/portable.rs
+@@ -0,0 +1,69 @@
++use crate::chess::{piece::Piece, types::Square};
++use super::{Bit, BitRays, INCOMING_SLIDERS_MASK, INCOMING_THREATS_MASK, PERMUTATION, PIECE_TO_BIT};
++
++#[derive(Clone, Copy)]
++#[repr(transparent)]
++pub struct Vector(pub [u8; 64]);
++
++impl Vector {
++    pub fn flip(mut self) -> Self {
++        self.0.rotate_left(32);
++        self
++    }
++    fn mask(self, predicate: impl Fn(usize, u8) -> bool) -> BitRays {
++        let mut result = 0;
++        for (index, value) in self.0.into_iter().enumerate() {
++            result |= u64::from(predicate(index, value)) << index;
++        }
++        BitRays(result)
++    }
++}
++
++pub struct Permutation {
++    pub indexes: Vector,
++}
++
++pub fn permutation_for(focus: Square) -> Permutation {
++    Permutation { indexes: Vector(PERMUTATION[focus.index()]) }
++}
++
++fn permute(permutation: &Permutation, mailbox: &[Option<Piece>; 64], ignore: Option<Square>) -> (Vector, Vector) {
++    let squares = permutation.indexes.0;
++    let pieces: [Option<Piece>; 64] = std::array::from_fn(|i| {
++        let index = usize::from(squares[i]);
++        if ignore.is_some_and(|square| square.index() == index) {
++            None
++        } else {
++            mailbox.get(index).copied().flatten()
++        }
++    });
++    let bits = Vector(pieces.map(|piece| piece.map_or(0, |piece| PIECE_TO_BIT[piece as usize].0)));
++    // The engine's generic threat builder consumes the same packed piece representation.
++    (unsafe { std::mem::transmute::<[Option<Piece>; 64], Vector>(pieces) }, bits)
++}
++
++pub fn permute_mailbox(permutation: &Permutation, mailbox: &[Option<Piece>; 64]) -> (Vector, Vector) {
++    permute(permutation, mailbox, None)
++}
++
++pub fn permute_mailbox_ignoring(permutation: &Permutation, mailbox: &[Option<Piece>; 64], ignore: Square) -> (Vector, Vector) {
++    permute(permutation, mailbox, Some(ignore))
++}
++
++pub fn closest_occupied(bits: Vector) -> BitRays {
++    let occupied = bits.mask(|_, piece| piece != 0);
++    let flagged = occupied.0 | 0x8181_8181_8181_8181;
++    BitRays(flagged ^ flagged.wrapping_sub(0x0303_0303_0303_0303)) & occupied
++}
++
++pub fn incoming_attackers(bits: Vector, closest: BitRays) -> BitRays {
++    bits.mask(|i, piece| piece & INCOMING_THREATS_MASK[i].0 != 0) & closest
++}
++
++pub fn incoming_sliders(bits: Vector, closest: BitRays) -> BitRays {
++    bits.mask(|i, piece| piece & INCOMING_SLIDERS_MASK[i].0 != 0) & closest & BitRays::NON_KNIGHT
++}
++
++pub fn test_bit(bits: Vector, bit: Bit) -> BitRays {
++    bits.mask(|_, piece| piece & bit.0 != 0)
++}
+--- a/src/nnue/network.rs
++++ b/src/nnue/network.rs
+@@ -12,7 +12,7 @@
+ 
+ use anyhow::Context;
+ use arrayvec::ArrayVec;
+-use memmap2::Mmap;
++
+ 
+ use crate::{
+     chess::{
+@@ -769,311 +769,23 @@
+ impl NNUEParams {
+     #[allow(clippy::too_many_lines)]
+     pub fn decompress_and_alloc() -> anyhow::Result<&'static Self> {
+-        #[cfg(not(feature = "zstd"))]
+-        type ZstdDecoder<R, D> = ruzstd::decoding::StreamingDecoder<R, D>;
+-        #[cfg(feature = "zstd")]
+-        type ZstdDecoder<'a, R> = zstd::stream::Decoder<'a, R>;
+-
+-        // this function is not particularly happy about running in parallel.
+-        static LOCK: Mutex<()> = Mutex::new(());
+-        // additionally, we'd quite like to cache the results of this function.
+-        static CACHED: OnceLock<Mmap> = OnceLock::new();
+-
+-        // If we’re under MIRI, this function is way too slow.
+-        if cfg!(miri) {
+-            static MIRI_NULL_NETWORK: LazyLock<Box<NNUEParams>> = LazyLock::new(|| {
+-                // Safety: All bitpatterns of Self are valid.
+-                unsafe { Box::new_zeroed().assume_init() }
+-            });
+-            return Ok(&*MIRI_NULL_NETWORK);
+-        }
+-
+-        if EMBEDDED_NNUE_VERBATIM {
+-            // if we're using the verbatim network, we don't need to decompress anything.
+-            // just return a reference to the static network.
+-            // SAFETY: The static network is valid for the lifetime of the program,
+-            // and is the same size as the NNUEParams struct.
+-            #[allow(clippy::cast_ptr_alignment)]
+-            unsafe {
+-                let ptr = EMBEDDED_NNUE.as_ptr();
+-                assert_eq!(
+-                    size_of::<Self>(),
+-                    EMBEDDED_NNUE.len(),
+-                    "Verbatim NNUE is not the right size, expected {} bytes, got {} bytes",
+-                    size_of::<Self>(),
+-                    EMBEDDED_NNUE.len()
+-                );
+-                assert_eq!(
+-                    ptr.align_offset(64),
+-                    0,
+-                    "Embedded NNUE is not aligned to 64 bytes, ptr is {ptr:p}"
+-                );
+-                // SAFETY: We know that the pointer is valid and aligned.
+-                return Ok(&*ptr.cast::<Self>());
+-            }
+-        }
+-
+-        let _guard = LOCK.lock().unwrap();
+-        // check if we've already loaded the weights
+-        if let Some(cached) = CACHED.get() {
+-            // cast the mmap to a NNUEParams
+-            // SAFETY: We check that the mmap is the right size and alignment.
+-            #[allow(clippy::cast_ptr_alignment)]
+-            let params: &'static Self = unsafe { &*cached.as_ptr().cast::<Self>() };
+-
+-            return Ok(params);
+-        }
+-
+-        let weights_file_name = format!(
+-            "viridithas-shared-network-weights-{}-{}-{}-{:X}.bin",
+-            std::env::consts::ARCH,
+-            std::env::consts::OS,
+-            // target cpu
+-            nnue::simd::ARCH,
+-            // avoid clashing with other versions
+-            nnue_checksum(),
+-        );
+-
+-        let temp_dir = std::env::temp_dir();
+-        let weights_path = temp_dir.join(&weights_file_name);
+-
+-        // Try to open existing weights file
+-        let exists = weights_path
+-            .try_exists()
+-            .with_context(|| format!("Could not check existence of {}", weights_path.display()))?;
+-
+-        if exists {
+-            let mmap = Self::map_weight_file(&weights_path).with_context(|| {
+-                format!(
+-                    "Failed while attempting to load pre-existing weight file at {}",
+-                    weights_path.display()
+-                )
+-            })?;
+-
+-            // store the mmap in the cache
+-            CACHED.set(mmap).unwrap();
+-
+-            // cast the mmap to a NNUEParams
+-            // SAFETY: We check that the mmap is the right size and alignment.
+-            #[allow(clippy::cast_ptr_alignment)]
+-            let params: &'static Self = unsafe { &*CACHED.get().unwrap().as_ptr().cast::<Self>() };
+-
+-            return Ok(params);
+-        }
+-
+         let mut net = QuantisedNetwork::zeroed();
+-        // SAFETY: QN is POD and we only write to it.
+-        let mut mem = unsafe {
++        let mut memory = unsafe {
+             std::slice::from_raw_parts_mut(
+                 std::ptr::from_mut(net.as_mut()).cast::<u8>(),
+                 size_of::<QuantisedNetwork>(),
+             )
+         };
+-        let expected_bytes = mem.len() as u64;
+-        let decoding_start = std::time::Instant::now();
+-        let mut decoder = ZstdDecoder::new(EMBEDDED_NNUE)
+-            .with_context(|| "Failed to construct zstd decoder for NNUE weights.")?;
+-        let bytes_written = std::io::copy(&mut decoder, &mut mem)
+-            .with_context(|| "Failed to decompress NNUE weights.")?;
+-        let decoding_time = decoding_start.elapsed();
+-        println!(
+-            "info string decompressed NNUE weights in {}us",
+-            decoding_time.as_micros()
+-        );
+-        anyhow::ensure!(
+-            bytes_written == expected_bytes,
+-            "encountered issue while decompressing NNUE weights, expected {expected_bytes} bytes, but got {bytes_written}"
+-        );
+-        let use_simd = cfg!(any(target_arch = "x86_64", target_feature = "neon"));
+-        let net = net.permute(use_simd);
+-
+-        // create a temporary file to store the weights
+-        // uses a path unique to our process to avoid
+-        // a race condition where one process is quicker at
+-        // writing the file than another.
+-        let temp_path = weights_path.with_extension(format!("tmp.{}", std::process::id()));
+-
+-        // If we get here, we need to create and populate the weights file
+-        let file = OpenOptions::new()
+-            .read(true)
+-            .write(true)
+-            .create(true)
+-            .truncate(true)
+-            // use a temporary path to avoid race conditions
+-            .open(&temp_path)
+-            .with_context(|| format!("Failed to open temporary file at {}", temp_path.display()))?;
+-
+-        // Allocate the file to the right size
+-        let size = size_of::<Self>();
+-        file.set_len(size as u64).with_context(|| {
+-            format!(
+-                "Failed to set length of file at {} to {size}",
+-                temp_path.display()
+-            )
+-        })?;
+-
+-        // SAFETY: This file must not be modified while we have a reference to it.
+-        // we avoid doing this ourselves, but we can't defend against other processes.
+-        let mut mmap = unsafe {
+-            memmap2::MmapOptions::new()
+-                .map_mut(&file)
+-                .with_context(|| format!("Failed to map temp file at {}", temp_path.display()))?
+-        };
+-
+-        // Verify that the pointer is aligned to 64 bytes
+-        anyhow::ensure!(
+-            mmap.as_ptr().align_offset(64) == 0,
+-            "Temporary file mmap pointer is not aligned to 64 bytes"
+-        );
+-
+-        // write the NNUEParams to the mmap
+-        #[allow(clippy::cast_ptr_alignment)]
+-        let ptr = mmap.as_mut_ptr().cast::<Self>();
+-        // SAFETY: We just allocated the mmap, and we know that the pointer is aligned to 64 bytes.
+-        unsafe {
+-            std::ptr::copy_nonoverlapping(net.as_ref(), ptr, 1);
+-        }
+-
+-        // sync the file to disk
+-        mmap.flush().with_context(|| {
+-            format!(
+-                "Failed to flush mmaped temporary file at {}",
+-                temp_path.display()
+-            )
+-        })?;
+-
+-        // move the file to the correct path
+-        let rename_result = std::fs::rename(&temp_path, &weights_path);
+-
+-        // if the file now exists, either we succeeded or got beaten to the punch:
+-        let exists = weights_path
+-            .try_exists()
+-            .with_context(|| format!("Could not check existence of {}", weights_path.display()))?;
+-
+-        if !exists {
+-            let tfile = temp_path.file_name().unwrap_or_else(|| "<empty>".as_ref());
+-            let wfile = weights_path
+-                .file_name()
+-                .unwrap_or_else(|| "<empty>".as_ref());
+-
+-            rename_result.with_context(|| {
+-                format!(
+-                    "Failed to rename temp file from {} to {} in {}",
+-                    tfile.display(),
+-                    wfile.display(),
+-                    temp_dir.display()
+-                )
+-            })?;
+-
+-            panic!("Somehow rename succeeded but the file doesn't exist!");
+-        }
+-
+-        #[cfg(debug_assertions)]
+-        {
+-            // log that we've created the file freshly
+-            println!(
+-                "Created NNUE weights file at {} from decompressed data",
+-                weights_path.display()
+-            );
+-        }
+-
+-        // file created, return the mapped weights
+-        let mmap = Self::map_weight_file(&weights_path).with_context(|| {
+-            format!(
+-                "Failed while attempting to load just-created weight file at {}",
+-                weights_path.display()
+-            )
+-        })?;
+-
+-        // store the mmap in the cache
+-        CACHED.set(mmap).unwrap();
+-
+-        // cast the mmap to a NNUEParams
+-        // SAFETY: We check that the mmap is the right size and alignment.
+-        #[allow(clippy::cast_ptr_alignment)]
+-        let params: &'static Self = unsafe { &*CACHED.get().unwrap().as_ptr().cast::<Self>() };
+-
+-        Ok(params)
+-    }
+-
+-    fn map_weight_file(weights_path: &Path) -> anyhow::Result<Mmap> {
+-        let without_full_ext = weights_path.with_extension("tmp");
+-        let without_full_ext = without_full_ext.as_os_str().to_string_lossy();
+-
+-        // wait until there are no temporary files left
+-        //
+-        // this is a bit of a hack, but it's the best way to ensure that the file is
+-        // fully written before we try to use it.
+-        let temp_dir_path = weights_path.parent().with_context(|| {
+-            format!(
+-                "Weights path ({}) is not in a directory!",
+-                weights_path.display()
+-            )
+-        })?;
+-        while std::fs::read_dir(temp_dir_path)
+-            .with_context(|| {
+-                format!(
+-                    "Failed to read temporary directory at {}",
+-                    temp_dir_path.display()
+-                )
+-            })?
+-            .filter_map(Result::ok)
+-            .any(|entry| {
+-                entry
+-                    .file_name()
+-                    .to_string_lossy()
+-                    .contains(&*without_full_ext)
+-            })
+-        {
+-            std::thread::sleep(Duration::from_millis(100));
+-        }
+-
+-        let file = File::open(weights_path).with_context(|| {
+-            format!("Failed to open weights file at {}", weights_path.display())
+-        })?;
+-        // SAFETY: This file must not be modified while we have a reference to it.
+-        // we avoid doing this ourselves, but we can't defend against other processes.
+-        let mmap = unsafe {
+-            memmap2::MmapOptions::new().map(&file).with_context(|| {
+-                format!("Failed to map weights file at {}", weights_path.display())
+-            })?
+-        };
+-
+-        anyhow::ensure!(
+-            mmap.len() == size_of::<Self>(),
+-            "Wrong number of bytes: expected {}, got {}",
+-            size_of::<Self>(),
+-            mmap.len()
+-        );
+-
+-        anyhow::ensure!(
+-            mmap.as_ptr().align_offset(64) == 0,
+-            "Pointer is not aligned to 64 bytes"
+-        );
+-
+-        #[cfg(debug_assertions)]
+-        {
+-            // log the address of the mmap with pointer formatting
+-            println!(
+-                "Loaded NNUE weights from mmap at {:p} from file {}",
+-                mmap.as_ptr(),
+-                weights_path.display()
+-            );
+-        }
+-
+-        Ok(mmap)
++        let expected = memory.len() as u64;
++        let mut decoder = ruzstd::decoding::StreamingDecoder::new(EMBEDDED_NNUE)?;
++        let bytes = std::io::copy(&mut decoder, &mut memory)?;
++        anyhow::ensure!(bytes == expected, "NNUE data length {bytes}, expected {expected}");
++        Ok(Box::leak(net.permute(true)))
+     }
+ 
+     fn zeroed() -> Box<Self> {
+-        // SAFETY: NNUEParams can be zeroed.
+-        unsafe {
+-            let layout = std::alloc::Layout::new::<Self>();
+-            let ptr = std::alloc::alloc_zeroed(layout);
+-            if ptr.is_null() {
+-                std::alloc::handle_alloc_error(layout);
+-            }
+-            Box::from_raw(ptr.cast())
+-        }
++        // The numeric parameter arrays can all safely be initialized to zero.
++        unsafe { Box::new_zeroed().assume_init() }
+     }
+ 
+     pub fn select_feature_weights(&self, bucket: usize) -> &Align<[i16; PSQT_FEATURES * L1_SIZE]> {
+--- /dev/null
++++ b/src/nnue/portable_simd.rs
+@@ -0,0 +1,104 @@
++use std::array::from_fn;
++
++pub type S = i32;
++pub const INNER_ARCH: &str = "wasm";
++pub const U8_CHUNK: usize = 16;
++pub const I16_CHUNK: usize = 8;
++pub const F32_CHUNK: usize = 4;
++pub type VecI8 = Register<i8, 16>;
++pub type VecI16 = Register<i16, 8>;
++pub type VecI32 = Register<i32, 4>;
++pub type VecF32 = Register<f32, 4>;
++pub type Vec128U16 = Register<u16, 8>;
++
++#[derive(Clone, Copy)]
++#[repr(transparent)]
++pub struct Register<T, const N: usize>([T; N]);
++
++impl<T: Copy, const N: usize> Register<T, N> {
++    pub fn from_raw(value: [T; N]) -> Self { Self(value) }
++    pub fn inner(self) -> [T; N] { self.0 }
++    fn zip(self, other: Self, operation: impl Fn(T, T) -> T) -> Self {
++        Self(from_fn(|i| operation(self.0[i], other.0[i])))
++    }
++    unsafe fn load(source: *const T) -> Self {
++        // The caller supplies N consecutive lanes.
++        unsafe { Self(source.cast::<[T; N]>().read_unaligned()) }
++    }
++    unsafe fn store(self, target: *mut T) {
++        // The caller supplies space for N consecutive lanes.
++        unsafe { target.cast::<[T; N]>().write_unaligned(self.0) };
++    }
++}
++
++pub fn splat_i16(value: i16) -> VecI16 { Register([value; 8]) }
++pub fn zero_i16() -> VecI16 { splat_i16(0) }
++pub fn zero_i32() -> VecI32 { Register([0; 4]) }
++pub fn splat_f32(value: f32) -> VecF32 { Register([value; 4]) }
++pub fn zero_f32() -> VecF32 { splat_f32(0.0) }
++pub fn v128_zero() -> Vec128U16 { v128_splat(0) }
++pub fn v128_splat(value: u16) -> Vec128U16 { Register([value; 8]) }
++
++macro_rules! memory_ops {
++    ($load:ident, $store:ident, $reg:ty, $lane:ty) => {
++        pub unsafe fn $load(source: *const $lane) -> $reg {
++            unsafe { <$reg>::load(source) }
++        }
++        pub unsafe fn $store(target: *mut $lane, value: $reg) {
++            unsafe { value.store(target) }
++        }
++    };
++}
++memory_ops!(load_i16, store_i16, VecI16, i16);
++memory_ops!(load_i32, store_i32, VecI32, i32);
++memory_ops!(load_f32, store_f32, VecF32, f32);
++memory_ops!(v128_load, v128_store, Vec128U16, u16);
++
++pub unsafe fn store_u8(target: *mut u8, value: VecI8) { unsafe { value.store(target.cast()) }; }
++pub unsafe fn load_extend_i8(source: *const i8) -> VecI16 {
++    unsafe { Register::<i8, 8>::load(source) }.0.map(i16::from).into()
++}
++impl<T, const N: usize> From<[T; N]> for Register<T, N> {
++    fn from(value: [T; N]) -> Self { Self(value) }
++}
++
++pub fn add_i16(a: VecI16, b: VecI16) -> VecI16 { a.zip(b, i16::wrapping_add) }
++pub fn sub_i16(a: VecI16, b: VecI16) -> VecI16 { a.zip(b, i16::wrapping_sub) }
++pub fn max_i16(a: VecI16, b: VecI16) -> VecI16 { a.zip(b, i16::max) }
++pub fn min_i16(a: VecI16, b: VecI16) -> VecI16 { a.zip(b, i16::min) }
++pub fn v128_add(a: Vec128U16, b: Vec128U16) -> Vec128U16 { a.zip(b, u16::wrapping_add) }
++pub fn add_f32(a: VecF32, b: VecF32) -> VecF32 { a.zip(b, |x, y| x + y) }
++pub fn mul_f32(a: VecF32, b: VecF32) -> VecF32 { a.zip(b, |x, y| x * y) }
++pub fn min_f32(a: VecF32, b: VecF32) -> VecF32 { a.zip(b, f32::min) }
++pub fn max_f32(a: VecF32, b: VecF32) -> VecF32 { a.zip(b, f32::max) }
++pub fn madd_f32(a: VecF32, b: VecF32, c: VecF32) -> VecF32 {
++    Register(from_fn(|i| a.0[i] * b.0[i] + c.0[i]))
++}
++pub fn i32_to_f32(value: VecI32) -> VecF32 { Register(value.0.map(|x| x as f32)) }
++pub fn reduce_add_f32s(value: &[VecF32]) -> f32 { value.iter().flat_map(|v| v.0).sum() }
++
++pub fn shift_mul_high_i16<const SHIFT: i32>(a: VecI16, b: VecI16) -> VecI16 {
++    a.zip(b, |x, y| ((i32::from(x.wrapping_shl(SHIFT as u32)) * i32::from(y)) >> 16) as i16)
++}
++pub fn nonzero_mask_i32(value: VecI32) -> u16 {
++    value.0.into_iter().enumerate().fold(0, |mask, (i, x)| mask | (u16::from(x != 0) << i))
++}
++pub fn pack_i16_to_u8(a: VecI16, b: VecI16) -> VecI8 {
++    Register(from_fn(|i| (if i < 8 { a.0[i] } else { b.0[i - 8] }).clamp(0, 255) as i8))
++}
++pub fn madd_u8_to_i32(sum: VecI32, a: VecI8, b: VecI8) -> VecI32 {
++    Register(from_fn(|lane| {
++        (0..4).fold(sum.0[lane], |acc, offset| {
++            let i = lane * 4 + offset;
++            acc + i32::from(a.0[i] as u8) * i32::from(b.0[i])
++        })
++    }))
++}
++pub fn madd_2xu8_to_i32(sum: VecI32, a: VecI8, b: VecI8, c: VecI8, d: VecI8) -> VecI32 {
++    madd_u8_to_i32(madd_u8_to_i32(sum, a, b), c, d)
++}
++
++memory_ops!(load_i8, store_i8, VecI8, i8);
++pub unsafe fn load_u8(source: *const u8) -> VecI8 { unsafe { VecI8::load(source.cast()) } }
++pub fn splat_i32(value: i32) -> VecI32 { Register([value; 4]) }
++pub fn add_i32(a: VecI32, b: VecI32) -> VecI32 { a.zip(b, i32::wrapping_add) }
+--- a/src/nnue/simd.rs
++++ b/src/nnue/simd.rs
+@@ -408,7 +408,7 @@
+     pub const F32_CHUNK: usize = std::mem::size_of::<VecF32>() / std::mem::size_of::<f32>();
+ }
+ 
+-#[cfg(not(any(target_feature = "neon", target_feature = "avx512f")))]
++#[cfg(not(any(target_arch = "wasm32", target_feature = "neon", target_feature = "avx512f")))]
+ mod avx2 {
+     #![allow(non_camel_case_types)]
+     use std::arch::x86_64::*;
+@@ -1163,7 +1163,7 @@
+ #[cfg(target_feature = "avx512f")]
+ pub use avx512::*;
+ 
+-#[cfg(not(any(target_feature = "neon", target_feature = "avx512f")))]
++#[cfg(not(any(target_arch = "wasm32", target_feature = "neon", target_feature = "avx512f")))]
+ pub use avx2::*;
+ 
+ #[cfg(target_feature = "neon")]
+@@ -1180,3 +1180,9 @@
+ }
+ 
+ pub const ARCH: &str = INNER_ARCH;
++
++#[cfg(target_arch = "wasm32")]
++#[path = "portable_simd.rs"]
++mod portable;
++#[cfg(target_arch = "wasm32")]
++pub use portable::*;
+--- a/src/threadpool.rs
++++ b/src/threadpool.rs
+@@ -1,187 +1,29 @@
+-use std::sync::mpsc::{Receiver, SyncSender};
+-use std::sync::{Arc, Condvar, Mutex};
+ use std::thread::Scope;
+-
+ use vec1::Vec1;
+ 
+-// Handle for communicating with a worker thread.
+-// Contains a sender for sending messages to the worker thread,
+-// and a receiver for receiving messages from the worker thread.
+-pub struct WorkSender {
+-    // INVARIANT: Each send must be matched by a receive.
+-    sender: SyncSender<Box<dyn FnOnce() + Send>>,
+-    completion_signal: Arc<(Mutex<bool>, Condvar)>,
++pub struct WorkerThread;
++impl WorkerThread {
++    pub fn join(self) {}
+ }
+ 
+-/// Handle for the receiver side of a worker thread.
+-struct WorkReceiver {
+-    receiver: Receiver<Box<dyn FnOnce() + Send>>,
+-    completion_signal: Arc<(Mutex<bool>, Condvar)>,
++pub struct ReceiverHandle;
++impl ReceiverHandle {
++    pub fn join(self) {}
+ }
+ 
+-fn make_work_channel() -> (WorkSender, WorkReceiver) {
+-    let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+-    let completion_signal = Arc::new((Mutex::new(false), Condvar::new()));
+-
+-    (
+-        WorkSender {
+-            sender,
+-            completion_signal: Arc::clone(&completion_signal),
+-        },
+-        WorkReceiver {
+-            receiver,
+-            completion_signal,
+-        },
+-    )
++pub trait ScopeExt<'scope, 'env> {
++    fn spawn_into<F>(&'scope self, f: F, worker: &'scope WorkerThread) -> ReceiverHandle
++    where F: FnOnce() + Send + 'scope;
+ }
+ 
+-pub struct ReceiverHandle<'scope> {
+-    completion_signal: &'scope Arc<(Mutex<bool>, Condvar)>,
+-    received: bool,
+-}
+-
+-impl ReceiverHandle<'_> {
+-    pub fn join(mut self) {
+-        let (lock, cvar) = &**self.completion_signal;
+-        let mut completed = lock.lock().unwrap();
+-        while !*completed {
+-            completed = cvar.wait(completed).unwrap();
+-        }
+-        drop(completed);
+-        self.received = true;
++impl<'scope, 'env> ScopeExt<'scope, 'env> for Scope<'scope, 'env> {
++    fn spawn_into<F>(&'scope self, f: F, _worker: &'scope WorkerThread) -> ReceiverHandle
++    where F: FnOnce() + Send + 'scope {
++        f();
++        ReceiverHandle
+     }
+ }
+ 
+-impl Drop for ReceiverHandle<'_> {
+-    fn drop(&mut self) {
+-        // When the receiver handle is dropped, we ensure that we have received something.
+-        assert!(
+-            self.received,
+-            "ReceiverHandle was dropped without receiving a value"
+-        );
+-    }
++pub fn make_worker_threads(_num_threads: usize) -> Vec1<WorkerThread> {
++    Vec1::new(WorkerThread)
+ }
+-
+-pub trait ScopeExt<'scope, 'env> {
+-    fn spawn_into<F>(&'scope self, f: F, comms: &'scope WorkerThread) -> ReceiverHandle<'scope>
+-    where
+-        F: FnOnce() + Send + 'scope;
+-}
+-
+-impl<'scope, 'env> ScopeExt<'scope, 'env> for Scope<'scope, 'env> {
+-    fn spawn_into<'comms, F>(
+-        &'scope self,
+-        f: F,
+-        thread: &'scope WorkerThread,
+-    ) -> ReceiverHandle<'scope>
+-    where
+-        F: FnOnce() + Send + 'scope,
+-    {
+-        // Safety: This file is structured such that threads never hold the data longer than is permissible.
+-        let f = unsafe {
+-            std::mem::transmute::<
+-                Box<dyn FnOnce() + Send + 'scope>,
+-                Box<dyn FnOnce() + Send + 'static>,
+-            >(Box::new(f))
+-        };
+-
+-        // Reset the completion flag before sending the task
+-        {
+-            let (lock, _) = &*thread.comms.completion_signal;
+-            let mut completed = lock.lock().unwrap();
+-            *completed = false;
+-        }
+-
+-        thread
+-            .comms
+-            .sender
+-            .send(f)
+-            .expect("Failed to send function to worker thread");
+-
+-        ReceiverHandle {
+-            completion_signal: &thread.comms.completion_signal,
+-            // Important: We start with `received` as false.
+-            received: false,
+-        }
+-    }
+-}
+-
+-fn make_worker_thread() -> WorkerThread {
+-    let (sender, receiver) = make_work_channel();
+-
+-    let handle = std::thread::spawn(move || {
+-        while let Ok(work) = receiver.receiver.recv() {
+-            work();
+-            let (lock, cvar) = &*receiver.completion_signal;
+-            let mut completed = lock.lock().unwrap();
+-            *completed = true;
+-            drop(completed); // Release the lock before notifying
+-            cvar.notify_one();
+-        }
+-    });
+-
+-    WorkerThread {
+-        handle,
+-        comms: sender,
+-    }
+-}
+-
+-/// Create some number of worker threads. Panics if `num_threads` is zero.
+-pub fn make_worker_threads(num_threads: usize) -> Vec1<WorkerThread> {
+-    (0..num_threads)
+-        .map(|_| make_worker_thread())
+-        .collect::<Vec<_>>()
+-        .try_into()
+-        .unwrap()
+-}
+-
+-pub struct WorkerThread {
+-    handle: std::thread::JoinHandle<()>,
+-    comms: WorkSender,
+-}
+-
+-impl WorkerThread {
+-    pub fn join(self) {
+-        drop(self.comms); // Drop the sender to signal the worker thread to finish
+-        self.handle.join().expect("Worker thread panicked");
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    #[should_panic(expected = "ReceiverHandle was dropped without receiving a value")]
+-    fn test_work_sender_receiver() {
+-        let thread = make_worker_thread();
+-
+-        std::thread::scope(|s| {
+-            let _receiver_handle = s.spawn_into(
+-                || {
+-                    println!("Work is being done in the worker thread.");
+-                },
+-                &thread,
+-            );
+-        });
+-
+-        thread.join();
+-    }
+-
+-    #[test]
+-    fn test_work_sender_receiver_success() {
+-        let thread = make_worker_thread();
+-
+-        std::thread::scope(|s| {
+-            let receiver_handle = s.spawn_into(
+-                || {
+-                    println!("Work is being done in the worker thread.");
+-                },
+-                &thread,
+-            );
+-            receiver_handle.join(); // Ensure we receive the value
+-        });
+-
+-        thread.join();
+-    }
+-}
+--- a/src/uci.rs
++++ b/src/uci.rs
+@@ -55,10 +55,13 @@
+ const BENCH_THREADS: usize = 1;
+ 
+ static SET_TERM: Once = Once::new();
++#[link(wasm_import_module = "env")]
++unsafe extern "C" { fn chess_read_line(ptr: *mut u8, capacity: usize) -> usize; }
++
+ static STDIN_READER_THREAD_KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
+ #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+ pub fn main_loop() -> Result<(), UciError> {
+-    let version_extension = if cfg!(feature = "final-release") {
++    let version_extension = if cfg!(target_arch = "wasm32") {
+         ""
+     } else {
+         "-dev"
+@@ -74,7 +77,8 @@
+     let nnue_params =
+         NNUEParams::decompress_and_alloc().map_err(|e| UciError::NnueInit(e.to_string()))?;
+ 
+-    let (stdin, stdin_reader_handle) = stdin_reader(Arc::clone(&control))?;
++    let (_stdin_sender, stdin) = std::sync::mpsc::channel();
++    let mut input_buffer = vec![0u8; 65536];
+     let stdin = Mutex::new(stdin);
+     let stopped = AtomicBool::new(false);
+     let nodes = AtomicU64::new(0);
+@@ -94,13 +98,8 @@
+ 
+     loop {
+         std::io::stdout().flush()?;
+-        let Ok(line) = stdin
+-            .lock()
+-            .map_err(|_| UciError::Internal("failed to take lock on stdin"))?
+-            .recv()
+-        else {
+-            break;
+-        };
++        let length = unsafe { chess_read_line(input_buffer.as_mut_ptr(), input_buffer.len()) };
++        let line = String::from_utf8_lossy(&input_buffer[..length]);
+         let input = line.trim();
+ 
+         let res: Result<(), UciError> = match input {
+@@ -376,13 +375,6 @@
+             break;
+         }
+     }
+-    STDIN_READER_THREAD_KEEP_RUNNING.store(false, atomic::Ordering::SeqCst);
+-    if stdin_reader_handle.is_finished() {
+-        stdin_reader_handle
+-            .join()
+-            .map_err(|_| UciError::Thread("stdin reader thread panicked".to_string()))??;
+-    }
+-
+     #[cfg(feature = "stats")]
+     crate::stats::dump_and_plot();
+ 
+@@ -826,7 +818,7 @@
+ }
+ 
+ fn print_uci_response(info: &SearchInfo, full: bool) {
+-    let version_extension = if cfg!(feature = "final-release") {
++    let version_extension = if cfg!(target_arch = "wasm32") {
+         ""
+     } else {
+         "-dev"
