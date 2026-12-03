@@ -2,7 +2,7 @@
 // @name         Chess Helper Testing Loader
 // @name:ru      Chess Helper Testing Loader
 // @namespace    local.chesscom.coachicons.testing
-// @version      1.1.1
+// @version      1.1.3
 // @author       @chesshelperr
 // @description  Loads Chess Helper from GitHub in userscript managers.
 // @match        https://www.chess.com/*
@@ -17,7 +17,7 @@
 // @noframes
 // @run-at       document-idle
 // @sandbox      JavaScript
-// @require      https://raw.githubusercontent.com/tenmich/chess-helper/testing/helper.js?release=1.1.1
+// @require      https://raw.githubusercontent.com/tenmich/chess-helper/testing/helper.js?release=1.1.3
 // @updateURL    https://raw.githubusercontent.com/tenmich/chess-helper/testing/loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/tenmich/chess-helper/testing/loader.user.js
 // ==/UserScript==

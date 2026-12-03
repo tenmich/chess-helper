@@ -1,5 +1,10 @@
 # Chess Helper testing
 
+## 1.1.3
+
+- Hybrid evaluates two additional candidate lines at normal strengths and gives more weight to Maia's common moves among similarly safe options.
+- Android can recognize on-screen boards locally and show a hint above other apps.
+
 ## 1.1.2 mobile
 
 - Delivered the same menu and assets through bounded scriptlets for the iOS and Android WebViews.
